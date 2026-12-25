@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ID.4 Battery Health</title>
+<style>
+:root{color-scheme:light dark}
+body{font:18px system-ui;max-width:30rem;margin:auto;padding:1rem}
+button,input{font:inherit;width:100%;padding:.8rem;margin:.4rem 0;box-sizing:border-box}
+pre{white-space:pre-wrap}
+</style>
+<h1>ID.4 Battery Health</h1>
+<label>Usable kWh when new<input id="kwh" type="number" step="0.1" value="77"></label>
+<button id="classic">Connect: classic Bluetooth</button>
+<button id="ble">Connect: Bluetooth LE</button>
+<pre id="out">Turn the car on and leave it parked.</pre>
+<script>
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let buf = "", send;
+
+async function cmd(text) {
+  buf = "";
+  await send(enc.encode(text + "\r"));
+  const end = Date.now() + 6000;
+  while (!buf.includes(">") && Date.now() < end) await new Promise(r => setTimeout(r, 50));
+  if (!buf.includes(">")) throw new Error("Adapter timed out on " + text);
+  return buf.replace(/ /g, "").toUpperCase();
+}
+
+async function classic() {
+  const port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 38400 });
+  const writer = port.writable.getWriter(), reader = port.readable.getReader();
+  (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value);
+    }
+  })().catch(() => {});
+  send = data => writer.write(data);
+  return async () => { await reader.cancel(); reader.releaseLock(); writer.releaseLock(); await port.close(); };
+}
+
+async function ble() {
+  const ids = [0xfff0, 0xffe0, 0x18f0, "49535343-fe7d-4ae5-8fa9-9fafd205e455"];
+  const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: ids });
+  const gatt = await device.gatt.connect();
+  for (const service of await gatt.getPrimaryServices()) {
+    const chars = await service.getCharacteristics();
+    const rx = chars.find(c => c.properties.notify);
+    const tx = chars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+    if (!rx || !tx) continue;
+    rx.addEventListener("characteristicvaluechanged", e => buf += dec.decode(e.target.value));
+    await rx.startNotifications();
+    send = data => tx.properties.write ? tx.writeValueWithResponse(data) : tx.writeValueWithoutResponse(data);
+    return async () => gatt.disconnect();
+  }
+  gatt.disconnect();
+  throw new Error("This dongle's Bluetooth service isn't recognized.");
+}
+
+async function value(did, bytes) {
+  const reply = await cmd("22" + did);
+  const m = reply.match(new RegExp("62" + did + "([0-9A-F]{" + bytes * 2 + "})"));
+  if (!m) throw new Error("No valid answer for " + did + ": " + reply);
+  return parseInt(m[1], 16);
+}
+
+async function run(connect) {
+  const newKwh = Number($("kwh").value);
+  if (!(newKwh > 0)) return $("out").textContent = "Enter the usable kWh first.";
+  let close;
+  $("classic").disabled = $("ble").disabled = true;
+  try {
+    $("out").textContent = "Connecting…";
+    close = await connect();
+    for (const c of ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATCAF1", "ATSP6", "ATSH710", "ATCRA77A"]) await cmd(c);
+    const max = await value("2AB2", 4) / 1310.77;
+    for (const c of ["ATSP7", "ATCP17", "ATSHFC007B", "ATCRA17FE007B"]) await cmd(c);
+    const soc = await value("028C", 1) / 2.5;
+    $("out").textContent = `Estimated health: ${(max / newKwh * 100).toFixed(1)} %\nMax energy now: ${max.toFixed(1)} kWh\nCharge (BMS): ${soc.toFixed(1)} %`;
+  } catch (e) {
+    $("out").textContent = e.message;
+  } finally {
+    if (close) await close().catch(() => {});
+    $("classic").disabled = $("ble").disabled = false;
+  }
+}
+$("classic").onclick = () => run(classic);
+$("ble").onclick = () => run(ble);
+</script>
